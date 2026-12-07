@@ -1,54 +1,81 @@
-﻿"""Contract tests for Feature 30 - SPF request creation + compare-and-swap (CAS).
+"""Contract tests for Feature 30 - SPF request creation + CAS.
 
 Role:   TEST
 Branch: test/obj3/req-cas
 Group:  6 - Requests (Objective 3)
 Owner:  OLEME ELOBO RONALD JEAN DE DIEU (ICTU20241912) - @olemsRonald
 
-These tests assert the behaviour that Feature 30 IMP must satisfy.
-Until `feat/obj3/req-create` is merged the tests are reported as XFAIL
-(expected failure) so CI stays green. Once the implementation lands they
-flip to XPASS, which is the signal to delete the guard in `client()` and
-promote this file to a hard requirement.
+Contract source: docs/api/requests.yaml on PR #178 (30/IMP) + ADR-0004.
+Scope agreed with 30/IMP in PR #226:
 
-Run locally:
-    pytest tests/integration/requests/test_req_cas.py -v
+  * Feature 30 exposes POST /v1/api/requests and GET /v1/api/requests/{id}.
+  * Transition endpoints (assign, start, collect, cancel, reject) belong to
+    Features 31, 33 and 34. They are NOT tested here.
+  * The CAS surface of Feature 30 is therefore the version/ETag contract plus
+    the one-active-request-per-location rule.
+  * Auth is an RS256 bearer token (ADR-0001). The service takes `tenant_id`
+    and `sub` only from the verified token, never from a client header.
 
-Contract assumptions (adjust the constants below if IMP chooses different names):
-    * Service base path ....... /v1/requests
-    * Tenant scoping .......... X-Tenant-Id header (populated by the gateway JWT)
-    * Create payload .......... {"waste_location_id": "<uuid>", "notes": "<str?>"}
-    * Create response ......... 201, {"id": "<uuid>", "status": "REQUESTED", "version": 1}
-    * CAS transition .......... PATCH /v1/requests/{id}/status
-                                {"status": "ASSIGNED", "expected_version": 1}
-    * Stale expected_version .. 409 with {"error": {"code": "version_conflict"}}
+Environment: creation validates `location_id` through the Locations HTTP API,
+so these tests need that service (or its stub) reachable, otherwise the
+service correctly answers 503 LOCATIONS_UNAVAILABLE.
+
+Until 30/IMP lands `app.main`, the suite reports XFAIL; once it lands the
+tests flip to XPASS and the guard in `client`/`token_factory` is removed.
 """
 
 from __future__ import annotations
 
+import importlib
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
 pytestmark = pytest.mark.integration
 
-BASE = "/v1/requests"
+BASE = "/v1/api/requests"
 TENANT_A = "11111111-1111-1111-1111-111111111111"
 TENANT_B = "22222222-2222-2222-2222-222222222222"
+SUB_A = "citizen-a"
+SUB_B = "citizen-b"
+UNKNOWN_LOCATION = "00000000-0000-4000-8000-000000000000"
 
 
-def _headers(tenant: str = TENANT_A, idempotency_key: str | None = None) -> dict[str, str]:
-    headers = {"X-Tenant-Id": tenant}
-    if idempotency_key:
-        headers["Idempotency-Key"] = idempotency_key
-    return headers
+def _import_first(candidates: list[tuple[str, str]]):
+    """Return the first importable (module, attribute) pair that is callable."""
+    for module_name, attribute in candidates:
+        try:
+            module = importlib.import_module(module_name)
+        except ImportError:
+            continue
+        candidate = getattr(module, attribute, None)
+        if callable(candidate):
+            return candidate
+    return None
 
 
-def _new_payload() -> dict[str, str]:
-    return {
-        "waste_location_id": str(uuid.uuid4()),
-        "notes": "TEST role contract fixture - safe to delete",
-    }
+@pytest.fixture(scope="session")
+def token_factory():
+    """Signer for test bearer tokens: (sub, role, tenant_id) -> str.
+
+    30/IMP supplies this helper in PR #178. This fixture is the single seam
+    that depends on its final path; adjust the candidates when it lands.
+    """
+    helper = _import_first(
+        [
+            ("services.requests.app.auth", "issue_test_token"),
+            ("services.requests.app.auth", "make_test_token"),
+            ("app.auth", "issue_test_token"),
+            ("app.auth", "make_test_token"),
+        ]
+    )
+    if helper is None:
+        pytest.xfail(
+            "Test-token helper from 30/IMP (PR #178) is not importable yet; "
+            "point token_factory at its final path."
+        )
+    return helper
 
 
 @pytest.fixture()
@@ -56,19 +83,44 @@ def client():
     """HTTP client for the requests service, or an expected failure if absent."""
     try:
         from fastapi.testclient import TestClient
+    except Exception as exc:  # pragma: no cover - environment dependency
+        pytest.xfail(f"fastapi/httpx not installed: {exc}")
 
-        from services.requests.app import app  # type: ignore[import-not-found]
-    except Exception as exc:  # pragma: no cover - expected until Feature 30 merges
-        pytest.xfail(f"Feature 30 IMP (feat/obj3/req-create) not merged yet: {exc}")
+    app = None
+    for module_name in ("services.requests.app.main", "app.main"):
+        try:
+            app = getattr(importlib.import_module(module_name), "app")
+            break
+        except (ImportError, AttributeError):
+            continue
+    if app is None:
+        pytest.xfail("Feature 30 IMP (PR #178) does not expose app.main yet.")
 
     with TestClient(app) as test_client:
         yield test_client
 
 
-def _create(client, headers: dict[str, str] | None = None) -> dict:
-    response = client.post(f"{BASE}", json=_new_payload(), headers=headers or _headers())
-    assert response.status_code == 201, response.text
-    return response.json()
+def _auth(
+    token_factory,
+    tenant: str = TENANT_A,
+    sub: str = SUB_A,
+    role: str = "citizen",
+    idempotency_key: str | None = None,
+) -> dict[str, str]:
+    headers = {
+        "Authorization": f"Bearer {token_factory(sub=sub, role=role, tenant_id=tenant)}"
+    }
+    if idempotency_key:
+        headers["X-Idempotency-Key"] = idempotency_key
+    return headers
+
+
+def _create(client, token_factory, location_id: str, **auth_kwargs):
+    return client.post(
+        BASE,
+        json={"location_id": location_id},
+        headers=_auth(token_factory, **auth_kwargs),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -76,112 +128,155 @@ def _create(client, headers: dict[str, str] | None = None) -> dict:
 # ---------------------------------------------------------------------------
 
 
-def test_create_request_returns_requested_status(client):
-    """A freshly created request exists in REQUESTED with an audit-safe version."""
-    body = _create(client)
+def test_create_returns_requested_state_and_version_etag(client, token_factory):
+    """201 with state REQUESTED, version 1, ETag '"1"' and a Location header."""
+    location = str(uuid.uuid4())
 
-    assert uuid.UUID(body["id"])  # server-assigned, well-formed identifier
-    assert body["status"] == "REQUESTED"
+    response = _create(client, token_factory, location)
+
+    assert response.status_code == 201, response.text
+    body = response.json()
+    assert uuid.UUID(body["id"])
+    assert body["state"] == "REQUESTED"
     assert body["version"] == 1
+    assert body["location_id"] == location
+    assert body["tenant_id"] == TENANT_A
+    assert body["requested_by"] == SUB_A
+    assert body["priority"] == "NORMAL"
+    assert response.headers["ETag"] == '"1"'
+    assert response.headers["Location"].endswith(body["id"])
 
 
-def test_create_is_idempotent_for_same_key(client):
-    """Replaying the same Idempotency-Key must not create a second request."""
-    key = str(uuid.uuid4())
-    payload = _new_payload()
-    headers = _headers(idempotency_key=key)
-
-    first = client.post(BASE, json=payload, headers=headers)
-    second = client.post(BASE, json=payload, headers=headers)
-
-    assert first.status_code == 201, first.text
-    assert second.status_code in (200, 201), second.text
-    assert second.json()["id"] == first.json()["id"]
-
-
-def test_create_rejects_missing_waste_location(client):
-    """A request with no waste location is a client error, not a 500."""
-    response = client.post(BASE, json={"notes": "no location"}, headers=_headers())
+def test_missing_location_id_is_422(client, token_factory):
+    """The only required field is location_id; omitting it is a client error."""
+    response = client.post(BASE, json={}, headers=_auth(token_factory))
 
     assert response.status_code == 422, response.text
+    assert response.json()["code"] == "VALIDATION_ERROR"
+
+
+def test_unknown_location_is_404(client, token_factory):
+    """A location that does not exist in the caller's tenant is not found."""
+    response = _create(client, token_factory, UNKNOWN_LOCATION)
+
+    assert response.status_code == 404, response.text
+    assert response.json()["code"] == "LOCATION_NOT_FOUND"
 
 
 # ---------------------------------------------------------------------------
-# Compare-and-swap
+# Idempotency
 # ---------------------------------------------------------------------------
 
 
-def test_cas_transition_succeeds_with_current_version(client):
-    """PATCH with the current version moves REQUESTED -> ASSIGNED and bumps version."""
-    created = _create(client)
+def test_idempotent_replay_returns_the_stored_response(client, token_factory):
+    """Replaying the same X-Idempotency-Key returns the stored 201 unchanged."""
+    key = str(uuid.uuid4())
+    location = str(uuid.uuid4())
 
-    response = client.patch(
-        f"{BASE}/{created['id']}/status",
-        json={"status": "ASSIGNED", "expected_version": created["version"]},
-        headers=_headers(),
+    first = _create(client, token_factory, location, idempotency_key=key)
+    second = _create(client, token_factory, location, idempotency_key=key)
+
+    assert first.status_code == 201, first.text
+    assert second.status_code == 201, second.text
+    assert second.json() == first.json()
+    assert second.headers["ETag"] == first.headers["ETag"]
+
+
+def test_same_key_with_a_different_body_is_422(client, token_factory):
+    """A key is bound to one body; reusing it for another body is refused."""
+    key = str(uuid.uuid4())
+
+    first = _create(client, token_factory, str(uuid.uuid4()), idempotency_key=key)
+    second = _create(client, token_factory, str(uuid.uuid4()), idempotency_key=key)
+
+    assert first.status_code == 201, first.text
+    assert second.status_code == 422, second.text
+    assert second.json()["code"] == "IDEMPOTENCY_KEY_REUSED"
+
+
+# ---------------------------------------------------------------------------
+# One active request per location (the CAS guarantee of Feature 30)
+# ---------------------------------------------------------------------------
+
+
+def test_second_active_request_for_same_location_is_409(client, token_factory):
+    """A location may hold at most one REQUESTED/ASSIGNED/IN_PROGRESS request."""
+    location = str(uuid.uuid4())
+
+    first = _create(client, token_factory, location)
+    assert first.status_code == 201, first.text
+
+    second = _create(client, token_factory, location)
+
+    assert second.status_code == 409, second.text
+    body = second.json()
+    assert body["code"] == "ACTIVE_REQUEST_EXISTS"
+    assert body["existing_request_id"] == first.json()["id"]
+
+
+def test_concurrent_creates_admit_exactly_one_active_request(client, token_factory):
+    """Five simultaneous creates must not produce two active requests - ever."""
+    location = str(uuid.uuid4())
+    headers = _auth(token_factory)
+
+    def create(_: int):
+        return client.post(BASE, json={"location_id": location}, headers=headers)
+
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        responses = list(pool.map(create, range(5)))
+
+    codes = sorted(response.status_code for response in responses)
+    assert codes.count(201) == 1, f"expected exactly one winner, got {codes}"
+    assert codes.count(409) == 4, f"expected four ACTIVE_REQUEST_EXISTS, got {codes}"
+    assert all(
+        response.json()["code"] == "ACTIVE_REQUEST_EXISTS"
+        for response in responses
+        if response.status_code == 409
     )
+
+
+# ---------------------------------------------------------------------------
+# Read + tenant isolation
+# ---------------------------------------------------------------------------
+
+
+def test_get_returns_etag_matching_the_version(client, token_factory):
+    """Every read exposes the version that later transitions must echo in If-Match."""
+    created = _create(client, token_factory, str(uuid.uuid4())).json()
+
+    response = client.get(f"{BASE}/{created['id']}", headers=_auth(token_factory))
 
     assert response.status_code == 200, response.text
     body = response.json()
-    assert body["status"] == "ASSIGNED"
-    assert body["version"] == created["version"] + 1
+    assert body["id"] == created["id"]
+    assert body["version"] == created["version"]
+    assert response.headers["ETag"] == f'"{body["version"]}"'
 
 
-def test_cas_rejects_stale_version(client):
-    """Two writers hold version 1; the second one must lose with 409."""
-    created = _create(client)
-    path = f"{BASE}/{created['id']}/status"
-    body = {"status": "ASSIGNED", "expected_version": 1}
+def test_get_from_another_tenant_is_404(client, token_factory):
+    """Ids from other tenants are not revealed: 404, never 403."""
+    created = _create(client, token_factory, str(uuid.uuid4()), tenant=TENANT_A).json()
 
-    first = client.patch(path, json=body, headers=_headers())
-    second = client.patch(path, json=body, headers=_headers())
-
-    assert first.status_code == 200, first.text
-    assert second.status_code == 409, second.text
-    assert second.json()["error"]["code"] == "version_conflict"
-
-
-def test_cas_only_one_concurrent_writer_wins(client):
-    """Under concurrency exactly one CAS succeeds; the rest conflict - never two."""
-    created = _create(client)
-    path = f"{BASE}/{created['id']}/status"
-    body = {"status": "ASSIGNED", "expected_version": 1}
-
-    results = [client.patch(path, json=body, headers=_headers()) for _ in range(5)]
-    codes = sorted(result.status_code for result in results)
-
-    assert codes.count(200) == 1, f"expected exactly one winner, got {codes}"
-    assert codes.count(409) == 4, f"expected four conflicts, got {codes}"
-
-
-def test_cas_rejects_illegal_transition(client):
-    """REQUESTED -> COLLECTED skips ASSIGNED/IN_PROGRESS and must be refused."""
-    created = _create(client)
-
-    response = client.patch(
-        f"{BASE}/{created['id']}/status",
-        json={"status": "COLLECTED", "expected_version": created["version"]},
-        headers=_headers(),
+    response = client.get(
+        f"{BASE}/{created['id']}",
+        headers=_auth(token_factory, tenant=TENANT_B, sub=SUB_B),
     )
 
-    assert response.status_code in (409, 422), response.text
+    assert response.status_code == 404, response.text
+    assert response.json()["code"] == "REQUEST_NOT_FOUND"
 
 
-# ---------------------------------------------------------------------------
-# Tenant isolation (Feature 17 exercises this path)
-# ---------------------------------------------------------------------------
+def test_missing_token_is_401(client):
+    """Creation requires a verified bearer token."""
+    response = client.post(BASE, json={"location_id": str(uuid.uuid4())})
+
+    assert response.status_code == 401, response.text
+    assert response.json()["code"] == "UNAUTHORIZED"
 
 
-def test_request_is_invisible_to_another_tenant(client):
-    """Tenant B must not be able to read or mutate Tenant A's request."""
-    created = _create(client, headers=_headers(TENANT_A))
+def test_healthz_is_open(client):
+    """Liveness is unauthenticated so the gateway can probe it."""
+    response = client.get("/healthz")
 
-    read = client.get(f"{BASE}/{created['id']}", headers=_headers(TENANT_B))
-    write = client.patch(
-        f"{BASE}/{created['id']}/status",
-        json={"status": "ASSIGNED", "expected_version": 1},
-        headers=_headers(TENANT_B),
-    )
-
-    assert read.status_code == 404, read.text
-    assert write.status_code == 404, write.text
+    assert response.status_code == 200, response.text
+    assert response.json() == {"status": "ok"}
