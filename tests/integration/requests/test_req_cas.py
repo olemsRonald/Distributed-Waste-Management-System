@@ -3,7 +3,7 @@
 Role:   TEST
 Branch: test/obj3/req-cas
 Group:  6 - Requests (Objective 3)
-Owner:  @olemsRonald
+Owner:  OLEME ELOBO RONALD JEAN DE DIEU (ICTU20241912) - @olemsRonald
 
 These tests assert the behaviour that Feature 30 IMP must satisfy.
 Until `feat/obj3/req-create` is merged the tests are reported as XFAIL
